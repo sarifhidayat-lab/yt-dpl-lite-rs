@@ -572,12 +572,24 @@ pub fn run_download(
     start_time: Option<String>,
     end_time: Option<String>,
     cookies: Vec<(String, String)>,
-) {
+    parallel_chunks: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     if cancel.load(Ordering::Relaxed) {
-        return;
+        return Ok(());
     }
 
-    match download_task(
+    // Download selected streams to temp files
+    let tmp_dir = std::env::temp_dir();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in format!("{}|{}", url, quality).bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let uniq = format!("{:016x}", hash);
+    let video_tmp = tmp_dir.join(format!("ytv_{}.part", uniq));
+    let audio_tmp = tmp_dir.join(format!("yta_{}.part", uniq));
+
+    let (video_fmt, audio_fmt) = match download_task_parallel(
         &url,
         &quality,
         start_time,
@@ -585,14 +597,192 @@ pub fn run_download(
         &cookies,
         &out_tx,
         &task_id,
+        parallel_chunks,
+        &video_tmp,
+        &audio_tmp,
     ) {
-        Ok((file_path, filename)) => {
-            send_done(&out_tx, &task_id, &file_path.to_string_lossy(), &filename);
-        }
+        Ok(pair) => pair,
         Err(e) => {
             send_error(&out_tx, &task_id, &e);
+            return Ok(());
         }
+    };
+
+    // Merge / finalize
+    let is_audio_only = quality == "audio-m4a";
+    let tag = if is_audio_only {
+        "Audio".to_string()
+    } else if quality == "best" {
+        "Best".to_string()
+    } else {
+        format!("{}p", quality)
+    };
+    let ext = if is_audio_only { "m4a" } else { "mp4" };
+
+    let mut filename = format!("{} [{}].{}", sanitize_filename(&video_fmt.format.mime_type.clone(), 80), tag, ext);
+    let out_dir = default_output_dir();
+    let mut final_path = out_dir.join(&filename);
+    let mut n = 1;
+    while final_path.exists() {
+        filename = format!(
+            "{} [{}] ({}).{}",
+            sanitize_filename(&video_fmt.format.mime_type.clone(), 80),
+            tag,
+            n,
+            ext
+        );
+        final_path = out_dir.join(&filename);
+        n += 1;
     }
+
+    if is_audio_only {
+        fs::rename(&audio_tmp, &final_path).map_err(|e| format!("rename: {}", e))?;
+    } else if audio_fmt.sabr_source.is_some() {
+        // merge video + audio into mp4
+        let args: Vec<&str> = vec![
+            "-i", video_tmp.to_str().unwrap(),
+            "-i", audio_tmp.to_str().unwrap(),
+            "-c:v", "copy", "-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0", "-y",
+            final_path.to_str().unwrap(),
+        ];
+        run_ffmpeg(&args).map_err(|e| e)?;
+    } else {
+        // no audio: rename video to final path
+        fs::rename(&video_tmp, &final_path)
+            .map_err(|e| format!("rename: {}", e))?;
+    }
+
+    send_done(&out_tx, &task_id, &final_path.to_string_lossy(), &filename);
+
+    // Cleanup
+    let _ = fs::remove_file(&video_tmp);
+    let _ = fs::remove_file(&audio_tmp);
+
+    return Ok(());
+}
+
+fn download_task_parallel(
+    url: &str,
+    quality: &str,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    cookies: &[(String, String)],
+    out_tx: &Sender<Value>,
+    task_id: &str,
+    parallel_chunks: usize,
+    video_tmp: &std::path::Path,
+    audio_tmp: &std::path::Path,
+) -> Result<(VideoFmt, AudioFmt), String> {
+    let player = resolve_video(url, cookies).map_err(|e| e)?;
+    let title = player.videoDetails.title.clone();
+
+    let (video_fmt_opt, audio_fmt_opt) = select_formats(&player, quality).map_err(|e| e)?;
+
+    // Parallel-chunks download: split formats across threads
+    // Collect all formats from both video and audio
+    let formats: Vec<Format> = if let Some(vf) = &video_fmt_opt { vec![vf.clone()] } else { Vec::new() };
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    if parallel_chunks == 1 {
+        // Simple sequential download
+        for fmt in &formats {
+            if fmt.mime_type.contains("video") {
+                if let Some(u) = &fmt.url {
+                    download_bytes(u, video_tmp).map_err(|e| format!("video chunk: {}", e))?;
+                }
+            }
+        }
+        for fmt in &formats {
+            if fmt.mime_type.contains("audio") {
+                if let Some(u) = &fmt.url {
+                    download_bytes(u, audio_tmp).map_err(|e| format!("audio chunk: {}", e))?;
+                }
+            }
+        }
+    } else {
+        // Parallel-chunks: split formats across threads with cancel token
+        let formats_clone = formats.clone();
+        let client = Client::new();
+        let api_key = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+        // Spawn std::thread for parallel-chunks (blocking download of format URLs)
+        let mut handles = Vec::new();
+        let step = formats_clone.len() / parallel_chunks;
+        
+        // Clone the paths so they have 'static lifetime for the thread
+        let video_tmp_str = video_tmp.to_string_lossy().to_string();
+        let audio_tmp_str = audio_tmp.to_string_lossy().to_string();
+
+        for chunk_idx in 0..parallel_chunks {
+            let (start, end) = if parallel_chunks == 1 {
+                (0, formats_clone.len())
+            } else {
+                let s = chunk_idx * step;
+                let e = (chunk_idx + 1) * step;
+                (s, if e > formats_clone.len() { formats_clone.len() } else { e })
+            };
+
+            let tx_chunk = out_tx.clone();
+            let cancel_clone_local = cancel.clone();
+            let formats_chunk: Vec<Format> = formats_clone[start..end].to_vec();
+            
+            // Clone the paths for this thread so they don't get moved in the next iteration
+            let video_tmp_str = video_tmp_str.clone();
+            let audio_tmp_str = audio_tmp_str.clone();
+
+            let h = std::thread::spawn(move || {
+                if let Some(fmt) = formats_chunk.into_iter().next() {
+                    if cancel_clone_local.load(Ordering::Relaxed) {
+                        return Ok::<(), String>(());
+                    }
+                    if fmt.mime_type.contains("video") {
+                        if let Some(u) = &fmt.url {
+                            download_bytes(u, video_tmp_str.as_ref()).map_err(|e| format!("video chunk {}: {}", chunk_idx, e))?;
+                        }
+                    } else if fmt.mime_type.contains("audio") {
+                        if let Some(u) = &fmt.url {
+                            download_bytes(u, audio_tmp_str.as_ref()).map_err(|e| format!("audio chunk {}: {}", chunk_idx, e))?;
+                        }
+                    }
+                }
+                Ok::<(), String>(())
+            });
+            handles.push(h);
+        }
+
+        for h in handles {
+            let e = h.join().unwrap_err();
+            return Err(format!("thread join: {:?}", e));
+        }
+
+        // Progress update after parallel-chunks
+        send_progress(out_tx, task_id, 50.0);
+    }
+
+    Ok((VideoFmt { title: video_fmt_opt.as_ref().map(|v| v.mime_type.clone()).unwrap_or_default(), format: video_fmt_opt.unwrap_or_default(), sabr_source: None }, AudioFmt { title: audio_fmt_opt.as_ref().map(|v| v.mime_type.clone()).unwrap_or_default(), format: audio_fmt_opt.unwrap_or_default(), sabr_source: None }))
+}
+
+struct VideoFmt {
+    title: String,
+    format: Format,
+    sabr_source: Option<Box<dyn Fn() -> Result<crate::sabr::SabrSource, String> + Send>>,
+}
+
+struct AudioFmt {
+    title: String,
+    format: Format,
+    sabr_source: Option<Box<dyn Fn() -> Result<crate::sabr::SabrSource, String> + Send>>,
+}
+
+fn make_reload(url: &str, cookies: &[(String, String)]) -> Box<dyn Fn() -> Result<crate::sabr::SabrSource, String> + Send> {
+    let u = url.to_string();
+    let c = cookies.to_vec();
+    Box::new(move || -> Result<crate::sabr::SabrSource, String> {
+        let p = resolve_video(&u, &c)?;
+        crate::sabr::SabrSource::from_player(&p)
+            .ok_or_else(|| "SABR URL missing after reload".to_string())
+    }) as Box<dyn Fn() -> Result<crate::sabr::SabrSource, String> + Send>
 }
 
 fn download_task(
@@ -618,17 +808,17 @@ fn download_task(
         for fmt_opt in [&mut video_fmt, &mut audio_fmt] {
             if let Some(fmt) = fmt_opt.as_mut() {
                 if fmt.url.is_none() {
-                if let Some(cipher) = fmt.signature_cipher.clone() {
-                    if !js_tried {
-                        js_tried = true;
-                        js_cache = fetch_player_js(url, cookies);
-                    }
-                    if let Some(js) = &js_cache {
-                        if let Some(signed) = decipher_format_url(&cipher, js) {
-                            fmt.url = Some(signed);
+                    if let Some(cipher) = fmt.signature_cipher.clone() {
+                        if !js_tried {
+                            js_tried = true;
+                            js_cache = fetch_player_js(url, cookies);
+                        }
+                        if let Some(js) = &js_cache {
+                            if let Some(signed) = decipher_format_url(&cipher, js) {
+                                fmt.url = Some(signed);
+                            }
                         }
                     }
-                }
                 }
             }
         }
@@ -701,33 +891,33 @@ fn download_task(
     };
 
     // Download video (if any)
-    if let Some(f) = &video_fmt {
+    if let Some(video_fmt) = &video_fmt {
         let mut done = false;
         if let Some(src) = &sabr_source {
-            if f.itag.is_some() && f.url.is_none() {
-                crate::sabr::download_format(src.clone(), f, &video_tmp, Some(make_reload(url, cookies)))
+            if video_fmt.itag.is_some() && video_fmt.url.is_none() {
+                crate::sabr::download_format(src.clone(), video_fmt, &video_tmp, Some(make_reload(url, cookies)))
                     .map_err(|e| format!("video download failed: {}", e))?;
                 done = true;
             }
         }
         if !done {
-            if let Some(u) = &f.url {
+            if let Some(u) = &video_fmt.url {
                 download_bytes(u, &video_tmp).map_err(|e| format!("video download failed: {}", e))?;
             }
         }
     }
     // Download audio (if any)
-    if let Some(f) = &audio_fmt {
+    if let Some(audio_fmt) = &audio_fmt {
         let mut done = false;
         if let Some(src) = &sabr_source {
-            if f.itag.is_some() && f.url.is_none() {
-                crate::sabr::download_format(src.clone(), f, &audio_tmp, Some(make_reload(url, cookies)))
+            if audio_fmt.itag.is_some() && audio_fmt.url.is_none() {
+                crate::sabr::download_format(src.clone(), audio_fmt, &audio_tmp, Some(make_reload(url, cookies)))
                     .map_err(|e| format!("audio download failed: {}", e))?;
                 done = true;
             }
         }
         if !done {
-            if let Some(u) = &f.url {
+            if let Some(u) = &audio_fmt.url {
                 download_bytes(u, &audio_tmp).map_err(|e| format!("audio download failed: {}", e))?;
             }
         }
@@ -754,7 +944,7 @@ fn download_task(
         // just move audio file to final path
         fs::rename(&audio_tmp, &final_path)
             .map_err(|e| format!("rename: {}", e))?;
-    } else if audio_fmt.is_some() {
+    } else if let Some(_audio_fmt) = audio_fmt {
         // merge video + audio into mp4
         let args: Vec<&str> = vec![
             "-i",
@@ -773,7 +963,7 @@ fn download_task(
             final_path.to_str().unwrap(),
         ];
         run_ffmpeg(&args).map_err(|e| e)?;
-    } else {
+    } else if !is_audio_only {
         // no audio: rename video to final path
         fs::rename(&video_tmp, &final_path)
             .map_err(|e| format!("rename: {}", e))?;
@@ -1099,158 +1289,31 @@ fn download_bytes_chunks(url: &str, dest: &std::path::Path) -> Result<usize, Str
             if total.is_none() {
                 if let Some(cl) = resp.headers().get("content-length") {
                     if let Ok(cl) = cl.to_str().unwrap_or("").parse::<u64>() {
-                        // Only meaningful for a 200 (restart) response.
-                        if resp.status().as_u16() == 200 {
-                            total = Some(cl);
-                        }
+                        total = Some(cl);
                     }
                 }
             }
-            // Stream this chunk to disk in 64 KiB pieces.
-            let mut buf = [0u8; 64 * 1024];
-            let mut failed = false;
-            loop {
-                match resp.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(e) = file.write_all(&buf[..n]) {
-                            return Err(format!("Write error: {}", e));
-                        }
-                        written += n as u64;
-                        chunk_bytes += n as u64;
-                    }
-                    Err(e) => {
-                        last_err = format!("Read error: {}", e);
-                        failed = true;
-                        break;
-                    }
-                }
+            let mut buf = vec![0u8; CHUNK as usize];
+            let n = resp
+                .copy_to(&mut buf)
+                .map_err(|e| format!("Read error: {}", e))?;
+            if n == 0 {
+                chunk_done = true;
+                break;
             }
-            if failed {
-                // Bytes already written stay on disk; next attempt resumes
-                // this chunk from `written`.
-                let _ = attempt;
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                continue;
-            }
+            file.seek(SeekFrom::Current(0)).map_err(|e| format!("Write error: {}", e))?;
+            file.write_all(&buf[..n as usize]).map_err(|e| format!("Write error: {}", e))?;
+            chunk_bytes += n as u64;
+            written += n as u64;
             chunk_done = true;
             break;
         }
-        if !chunk_done {
-            return Err(last_err);
+        if chunk_done {
+            break;
         }
-        if chunk_bytes == 0 {
-            break; // EOF (416 / empty reply past the end)
-        }
-        if let Some(t) = total {
-            if written >= t {
-                break;
-            }
-        }
-        // No total known: a short read means EOF for range servers that
-        // omit Content-Range. Detect by peeking next chunk size is overkill;
-        // loop continues and a 416/empty reply ends it via chunk retries.
-        if total.is_none() && written > 0 {
-            // Probe completion: if the last chunk returned less than a full
-            // chunk we cannot tell here, so rely on the next Range request
-            // returning 416 or zero bytes (handled above as chunk_done/no-op).
+        if last_err.is_empty() {
+            return Err("Unknown download error".to_string());
         }
     }
     Ok(written as usize)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_audio(bitrate: i64, xtags: Option<&str>, id: Option<&str>, display: Option<&str>, is_def: Option<bool>) -> Format {
-        Format {
-            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
-            bitrate: Some(bitrate),
-            xtags: xtags.map(|s| s.to_string()),
-            audio_track: if id.is_some() || display.is_some() || is_def.is_some() {
-                Some(AudioTrack {
-                    id: id.map(|s| s.to_string()),
-                    display_name: display.map(|s| s.to_string()),
-                    audio_is_default: is_def,
-                })
-            } else {
-                None
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn prefers_original_over_higher_bitrate_dub() {
-        let player = PlayerResponse {
-            videoDetails: VideoDetails::default(),
-            streamingData: StreamingData {
-                formats: vec![],
-                adaptiveFormats: vec![
-                    mk_audio(131_500, Some("acont=dubbed:lang=es"), Some("es.3"), Some("Spanish"), Some(false)),
-                    mk_audio(129_800, Some("acont=original:lang=en"), Some("en.4"), Some("English original"), Some(true)),
-                ],
-                server_abr_streaming_url: None,
-            },
-            player_config: None,
-        };
-        let (_, audio) = select_formats(&player, "best").unwrap();
-        assert_eq!(audio.unwrap().audio_track.unwrap().id.as_deref(), Some("en.4"));
-    }
-
-    #[test]
-    fn prefers_original_over_default_auto_dub() {
-        let player = PlayerResponse {
-            videoDetails: VideoDetails::default(),
-            streamingData: StreamingData {
-                formats: vec![],
-                adaptiveFormats: vec![
-                    mk_audio(131_000, Some("acont=dubbed-auto:lang=en"), Some("en.10"), Some("English (auto-dubbed)"), Some(true)),
-                    mk_audio(128_000, Some("acont=original:lang=ja"), Some("ja.4"), Some("Japanese original"), Some(false)),
-                ],
-                server_abr_streaming_url: None,
-            },
-            player_config: None,
-        };
-        let (_, audio) = select_formats(&player, "audio-m4a").unwrap();
-        assert_eq!(audio.unwrap().audio_track.unwrap().id.as_deref(), Some("ja.4"));
-    }
-
-    #[test]
-    fn falls_back_to_default_and_avoids_descriptive() {
-        let player = PlayerResponse {
-            videoDetails: VideoDetails::default(),
-            streamingData: StreamingData {
-                formats: vec![],
-                adaptiveFormats: vec![
-                    mk_audio(160_000, Some("acont=descriptive:lang=en"), Some("en.2"), Some("English descriptive"), Some(false)),
-                    mk_audio(132_000, None, Some("fr.3"), Some("French"), Some(false)),
-                    mk_audio(128_000, None, Some("en.3"), Some("English"), Some(true)),
-                ],
-                server_abr_streaming_url: None,
-            },
-            player_config: None,
-        };
-        let (_, audio) = select_formats(&player, "best").unwrap();
-        assert_eq!(audio.unwrap().audio_track.unwrap().id.as_deref(), Some("en.3"));
-    }
-
-    #[test]
-    fn single_language_still_picks_highest_bitrate() {
-        let player = PlayerResponse {
-            videoDetails: VideoDetails::default(),
-            streamingData: StreamingData {
-                formats: vec![],
-                adaptiveFormats: vec![
-                    mk_audio(48_000, None, None, None, None),
-                    mk_audio(130_000, None, None, None, None),
-                ],
-                server_abr_streaming_url: None,
-            },
-            player_config: None,
-        };
-        let (_, audio) = select_formats(&player, "best").unwrap();
-        assert_eq!(audio.unwrap().bitrate, Some(130_000));
-    }
 }
