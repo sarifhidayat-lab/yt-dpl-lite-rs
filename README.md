@@ -36,9 +36,11 @@ flowchart LR
 - Surfaces human-readable `playabilityStatus` errors (`playability_error`) instead of generic JSON parse failures.
 - Includes best-effort `signatureCipher` deciphering (`fetch_player_js`, `decipher_signature`, `decipher_format_url`) for reverse/slice/swap operations.
 
-### 2. Format Selection (`select_formats`)
-- **`audio-m4a`**: Selects the highest-bitrate `audio/mp4` (AAC) stream and saves directly as `.m4a` with zero re-encoding.
-- **Numeric height (`"1080"`, `"720"`, `"480"`, `"360"`) or `"best"`**: Selects the best matching video track plus best compatible audio track, then merges them into `.mp4` via `ffmpeg`.
+### 2. Format & Audio Track Selection (`select_formats`)
+- **Original Audio Track Priority (`audio_track_rank` / `sort_audio_formats`)**: On multi-language or auto-dubbed YouTube videos, audio tracks are ranked before bitrate so the **original** track (`acont=original`, `audioTrack.id` ending in `.4`, or `original` in `displayName`) is always preferred over dubbed, auto-dubbed, and descriptive tracks. Single-language and unlabelled tracks fall back to `audioIsDefault` and then highest bitrate.
+- **`audio-m4a`**: Selects the highest-ranked/highest-bitrate `audio/mp4` (AAC) stream and saves directly as `.m4a` with zero re-encoding.
+- **Numeric height (`"1080"`, `"720"`, `"480"`, `"360"`) or `"best"`**: Selects the best matching video track plus the highest-ranked audio track, then merges them into `.mp4` via `ffmpeg`.
+- **Progress Reporting (`send_progress`)**: Estimates total size from `contentLength` (falling back to `length`) and clamps reported progress cleanly to `0–100%`.
 
 ### 3. Resumable Chunked & SABR Downloading
 - **Direct Range Downloader (`download_bytes_chunks`)**: Streams downloads directly to disk in **8 MiB bounded Range chunks** with per-chunk retries, partial-file resume on retry, cancellation checks (`AtomicBool`), and automatic temp-file cleanup on completion.
@@ -127,6 +129,11 @@ powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -ExtensionId <
 cargo build --release
 chmod +x scripts/install-host.sh scripts/uninstall-host.sh
 ./scripts/install-host.sh <YOUR_32_CHAR_EXTENSION_ID>
+```
+
+### Run Tests
+```bash
+cargo test
 ```
 
 ### Verify Connection (Optional)
