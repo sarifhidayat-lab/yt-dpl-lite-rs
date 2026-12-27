@@ -15,12 +15,17 @@ fn send_msg(out_tx: &Sender<Value>, msg: Value) {
 }
 
 fn send_progress(out_tx: &Sender<Value>, task_id: &str, progress: f64) {
+    let pct = if progress.is_finite() {
+        progress.clamp(0.0, 100.0).round() as u64
+    } else {
+        0
+    };
     send_msg(
         out_tx,
         json!({
             "type": "PROGRESS",
             "taskId": task_id,
-            "progress": (progress * 100.0).round() as u64,
+            "progress": pct,
             "speedMBps": 0,
             "detail": "Downloading"
         }),
@@ -81,6 +86,16 @@ pub(crate) struct StreamingData {
 }
 
 #[derive(Clone, Deserialize, Default)]
+pub(crate) struct AudioTrack {
+    #[serde(rename = "displayName", default)]
+    pub(crate) display_name: Option<String>,
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+    #[serde(rename = "audioIsDefault", default)]
+    pub(crate) audio_is_default: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, Default)]
 pub(crate) struct Format {
     #[serde(rename = "mimeType", default)]
     pub(crate) mime_type: String,
@@ -92,6 +107,8 @@ pub(crate) struct Format {
     pub(crate) content_length: Option<String>,
     #[serde(default)]
     pub(crate) xtags: Option<String>,
+    #[serde(rename = "audioTrack", default)]
+    pub(crate) audio_track: Option<AudioTrack>,
     #[serde(rename = "approxDurationMs", default)]
     pub(crate) approx_duration_ms: Option<String>,
     #[serde(rename = "signatureCipher", default)]
@@ -359,6 +376,78 @@ fn resolve_video(url: &str, cookies: &[(String, String)]) -> Result<PlayerRespon
     }
 }
 
+fn xtag_value<'a>(xtags: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let prefix = format!("{}=", key);
+    xtags?.split(':').find_map(|part| part.strip_prefix(&prefix))
+}
+
+/// Rank audio tracks so original audio is always preferred over dubbed,
+/// auto-dubbed, and descriptive tracks (higher is better).
+fn audio_track_rank(f: &Format) -> i32 {
+    let acont = xtag_value(f.xtags.as_deref(), "acont");
+    let id_suffix = f
+        .audio_track
+        .as_ref()
+        .and_then(|t| t.id.as_deref())
+        .and_then(|id| id.rsplit_once('.').map(|(_, suf)| suf));
+    let display_lower = f
+        .audio_track
+        .as_ref()
+        .and_then(|t| t.display_name.as_deref())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_default = f
+        .audio_track
+        .as_ref()
+        .and_then(|t| t.audio_is_default)
+        .unwrap_or(false);
+
+    let is_original = acont == Some("original")
+        || id_suffix == Some("4")
+        || display_lower.contains("original");
+    if is_original {
+        return if is_default { 41 } else { 40 };
+    }
+
+    let is_descriptive = acont == Some("descriptive")
+        || id_suffix == Some("2")
+        || display_lower.contains("descriptive");
+    if is_descriptive {
+        return 5;
+    }
+
+    let is_auto_dub = acont == Some("dubbed-auto")
+        || id_suffix == Some("10")
+        || display_lower.contains("auto-dubbed");
+    if is_auto_dub {
+        return if is_default { 11 } else { 10 };
+    }
+
+    let is_dubbed = acont == Some("dubbed")
+        || acont == Some("secondary")
+        || id_suffix == Some("3");
+    if is_dubbed {
+        return if is_default { 20 } else { 15 };
+    }
+
+    if f.audio_track.is_none() && acont.is_none() {
+        return 30;
+    }
+    if is_default {
+        35
+    } else {
+        20
+    }
+}
+
+fn sort_audio_formats(audios: &mut [Format]) {
+    audios.sort_by(|a, b| {
+        audio_track_rank(b)
+            .cmp(&audio_track_rank(a))
+            .then_with(|| b.bitrate.unwrap_or(0).cmp(&a.bitrate.unwrap_or(0)))
+    });
+}
+
 fn select_formats(player: &PlayerResponse, quality: &str) -> Result<(Option<Format>, Option<Format>), String> {
     let mut videos: Vec<Format> = player
         .streamingData
@@ -382,7 +471,7 @@ fn select_formats(player: &PlayerResponse, quality: &str) -> Result<(Option<Form
         if audios.is_empty() {
             return Err("No audio-m4a format available".to_string());
         }
-        audios.sort_by(|a, b| b.bitrate.unwrap_or(0).cmp(&a.bitrate.unwrap_or(0)));
+        sort_audio_formats(&mut audios);
         let best = audios.remove(0);
         return Ok((None, Some(best)));
     }
@@ -411,8 +500,8 @@ fn select_formats(player: &PlayerResponse, quality: &str) -> Result<(Option<Form
     }
     let video = if videos.is_empty() { None } else { Some(videos.remove(0)) };
 
-    // audio: best
-    audios.sort_by(|a, b| b.bitrate.unwrap_or(0).cmp(&a.bitrate.unwrap_or(0)));
+    // audio: prefer original/default track, then highest bitrate
+    sort_audio_formats(&mut audios);
     let audio = if audios.is_empty() { None } else { Some(audios.remove(0)) };
 
     Ok((video, audio))
@@ -573,15 +662,18 @@ fn download_task(
         n += 1;
     }
 
-    // Total bytes (best effort, from format length fields)
-    let total: f64 = video_fmt
-        .as_ref()
-        .and_then(|f| f.length)
-        .unwrap_or(0.0)
-        + audio_fmt
-            .as_ref()
-            .and_then(|f| f.length)
-            .unwrap_or(0.0);
+    // Total bytes (best effort, from format contentLength / length fields)
+    let fmt_len = |f: &Option<Format>| -> f64 {
+        f.as_ref()
+            .and_then(|fmt| {
+                fmt.content_length
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or(fmt.length)
+            })
+            .unwrap_or(0.0)
+    };
+    let total: f64 = fmt_len(&video_fmt) + fmt_len(&audio_fmt);
 
     // Download selected streams to temp files
     let tmp_dir = std::env::temp_dir();
@@ -1065,4 +1157,100 @@ fn download_bytes_chunks(url: &str, dest: &std::path::Path) -> Result<usize, Str
         }
     }
     Ok(written as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_audio(bitrate: i64, xtags: Option<&str>, id: Option<&str>, display: Option<&str>, is_def: Option<bool>) -> Format {
+        Format {
+            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+            bitrate: Some(bitrate),
+            xtags: xtags.map(|s| s.to_string()),
+            audio_track: if id.is_some() || display.is_some() || is_def.is_some() {
+                Some(AudioTrack {
+                    id: id.map(|s| s.to_string()),
+                    display_name: display.map(|s| s.to_string()),
+                    audio_is_default: is_def,
+                })
+            } else {
+                None
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prefers_original_over_higher_bitrate_dub() {
+        let player = PlayerResponse {
+            videoDetails: VideoDetails::default(),
+            streamingData: StreamingData {
+                formats: vec![],
+                adaptiveFormats: vec![
+                    mk_audio(131_500, Some("acont=dubbed:lang=es"), Some("es.3"), Some("Spanish"), Some(false)),
+                    mk_audio(129_800, Some("acont=original:lang=en"), Some("en.4"), Some("English original"), Some(true)),
+                ],
+                server_abr_streaming_url: None,
+            },
+            player_config: None,
+        };
+        let (_, audio) = select_formats(&player, "best").unwrap();
+        assert_eq!(audio.unwrap().audio_track.unwrap().id.as_deref(), Some("en.4"));
+    }
+
+    #[test]
+    fn prefers_original_over_default_auto_dub() {
+        let player = PlayerResponse {
+            videoDetails: VideoDetails::default(),
+            streamingData: StreamingData {
+                formats: vec![],
+                adaptiveFormats: vec![
+                    mk_audio(131_000, Some("acont=dubbed-auto:lang=en"), Some("en.10"), Some("English (auto-dubbed)"), Some(true)),
+                    mk_audio(128_000, Some("acont=original:lang=ja"), Some("ja.4"), Some("Japanese original"), Some(false)),
+                ],
+                server_abr_streaming_url: None,
+            },
+            player_config: None,
+        };
+        let (_, audio) = select_formats(&player, "audio-m4a").unwrap();
+        assert_eq!(audio.unwrap().audio_track.unwrap().id.as_deref(), Some("ja.4"));
+    }
+
+    #[test]
+    fn falls_back_to_default_and_avoids_descriptive() {
+        let player = PlayerResponse {
+            videoDetails: VideoDetails::default(),
+            streamingData: StreamingData {
+                formats: vec![],
+                adaptiveFormats: vec![
+                    mk_audio(160_000, Some("acont=descriptive:lang=en"), Some("en.2"), Some("English descriptive"), Some(false)),
+                    mk_audio(132_000, None, Some("fr.3"), Some("French"), Some(false)),
+                    mk_audio(128_000, None, Some("en.3"), Some("English"), Some(true)),
+                ],
+                server_abr_streaming_url: None,
+            },
+            player_config: None,
+        };
+        let (_, audio) = select_formats(&player, "best").unwrap();
+        assert_eq!(audio.unwrap().audio_track.unwrap().id.as_deref(), Some("en.3"));
+    }
+
+    #[test]
+    fn single_language_still_picks_highest_bitrate() {
+        let player = PlayerResponse {
+            videoDetails: VideoDetails::default(),
+            streamingData: StreamingData {
+                formats: vec![],
+                adaptiveFormats: vec![
+                    mk_audio(48_000, None, None, None, None),
+                    mk_audio(130_000, None, None, None, None),
+                ],
+                server_abr_streaming_url: None,
+            },
+            player_config: None,
+        };
+        let (_, audio) = select_formats(&player, "best").unwrap();
+        assert_eq!(audio.unwrap().bitrate, Some(130_000));
+    }
 }
