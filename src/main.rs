@@ -14,7 +14,29 @@ fn send(out_tx: &mpsc::Sender<Value>, msg: Value) {
     let _ = out_tx.send(msg);
 }
 
+fn parse_args() -> Args {
+    let args: Vec<String> = std::env::args().collect();
+    let mut parallel_chunks = 1;
+    for arg in args.iter().skip(1) {
+        if arg == "--parallel-chunks" || arg == "-p" {
+            if let Some(val) = args.iter().position(|a| a == arg) {
+                if let Some(num) = args.get(val + 1).as_deref().and_then(|s| s.parse().ok()) {
+                    parallel_chunks = num;
+                }
+            }
+        }
+    }
+    Args { parallel_chunks }
+}
+
+struct Args {
+    parallel_chunks: usize,
+}
+
 fn main() {
+    // Simple command-line parsing for --parallel-chunks N
+    let args = parse_args();
+    
     // Channel for commands coming from stdin (read by a helper thread).
     let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
@@ -97,6 +119,7 @@ fn handle_message(msg: &Value, tasks: &mut HashMap<String, Arc<AtomicBool>>, out
             let start_time = msg["startTime"].as_str().map(|s| s.to_string());
             let end_time = msg["endTime"].as_str().map(|s| s.to_string());
             let cookies = parse_cookies(msg.get("cookies").cloned());
+            let parallel_chunks = msg.get("parallelChunks").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             // Create a cancel flag for this task.
             let cancel = Arc::new(AtomicBool::new(false));
             tasks.insert(task_id.clone(), cancel.clone());
@@ -106,12 +129,13 @@ fn handle_message(msg: &Value, tasks: &mut HashMap<String, Arc<AtomicBool>>, out
                 download::run_download(
                     task_id,
                     tx,
-                    cancel_flag,
+                    cancel,
                     url,
                     quality,
                     start_time,
                     end_time,
                     cookies,
+                    parallel_chunks,
                 );
             });
         }
