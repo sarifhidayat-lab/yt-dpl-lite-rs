@@ -1,0 +1,6 @@
+/target/
+/.cargo/config.toml
+com.shieldblock.ytdlp.json
+*.tmp
+.DS_Store
+Thumbs.db
